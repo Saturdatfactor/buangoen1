@@ -453,6 +453,7 @@
 
     function saveUsers(users) {
       localStorage.setItem(USERS_KEY, JSON.stringify(users));
+      Sync.push('users', users);
     }
 
     function getRecords() {
@@ -465,6 +466,7 @@
 
     function saveRecords(records) {
       localStorage.setItem(RECORDS_KEY, JSON.stringify(records));
+      Sync.push('records', records);
     }
 
     function loadSession() {
@@ -485,6 +487,214 @@
       localStorage.removeItem(SESSION_KEY);
       sessionStorage.removeItem(SESSION_KEY);
     }
+
+    /* =========================================================================
+       2b. CENTRAL SYNC — ข้อมูลกลางร่วมกันทุกเครื่อง (Firebase Realtime Database)
+       - ใส่ URL ของฐานข้อมูลที่ SYNC_DB_URL (ดูวิธีตั้งค่าในคำอธิบาย)
+       - ถ้ายังเว้นว่าง ระบบจะทำงานแบบเดิม (เก็บเฉพาะในเครื่องนี้)
+       ========================================================================= */
+    const SYNC_DB_URL = 'https://pearphan-f74d5-default-rtdb.asia-southeast1.firebasedatabase.app/
+    const SYNC_ROOT   = 'bn_5e2b2f2a8ac82d00b70c3fb0';
+
+    const Sync = (() => {
+      const COLS = { users: USERS_KEY, records: RECORDS_KEY };
+      const last = { users: {}, records: {} };          // id -> JSON ที่ซิงค์ล่าสุด
+      const known = { users: new Set(), records: new Set() }; // id ที่เคยยืนยันว่าอยู่บนศูนย์กลาง
+      const wires = { users: {}, records: {} };         // ข้อมูลดิบจากศูนย์กลาง
+      const bc = {};                                    // blobKey -> dataURL (รูป/ลายเซ็น)
+      const enabled = !!SYNC_DB_URL;
+      const base = SYNC_DB_URL.replace(/\/+$/, '') + '/' + SYNC_ROOT;
+      let chain = Promise.resolve(), pill = null, readyRes;
+      const ready = new Promise(r => { readyRes = r; });
+      const hsh = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + '.' + s.length; };
+      const SK = 'soh_buangoen_sync_state_v1';
+      function saveState() { try { localStorage.setItem(SK, JSON.stringify({ last, known: { users: [...known.users], records: [...known.records] } })); } catch {} }
+      function loadState() { try { const s = JSON.parse(localStorage.getItem(SK) || 'null'); if (s) { Object.assign(last.users, s.last.users); Object.assign(last.records, s.last.records); s.known.users.forEach(i => known.users.add(i)); s.known.records.forEach(i => known.records.add(i)); } } catch {} }
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+      const sj = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x))
+        ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x);
+      const localList = c => (c === 'users' ? getUsers() : getRecords());
+      const storeLocal = (c, list) => localStorage.setItem(COLS[c], JSON.stringify(list));
+      const http = (p, m, b) => fetch(base + p + '.json', { method: m, body: b === undefined ? undefined : JSON.stringify(b) })
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+
+      function setStatus(s) {
+        if (!pill) {
+          const st = document.createElement('style');
+          st.textContent = '#syncPill{position:fixed;left:8px;bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:40;font:600 11px Prompt,Sarabun,sans-serif;padding:3px 9px;border-radius:99px;background:#fff;border:1px solid #E2E8E4;box-shadow:0 1px 4px rgba(0,0,0,.08);pointer-events:none}@media(min-width:900px){#syncPill{bottom:8px}}@media print{#syncPill{display:none}}';
+          document.head.appendChild(st);
+          pill = document.createElement('div'); pill.id = 'syncPill'; document.body.appendChild(pill);
+        }
+        const map = { ok: ['#047857', '● ซิงค์ข้อมูลกลางแล้ว'], err: ['#B45309', '● เชื่อมต่อไม่ได้ (เก็บในเครื่องไว้ก่อน)'], local: ['#64748B', '● โหมดเครื่องเดียว (ยังไม่ได้ตั้งค่าที่เก็บกลาง)'] };
+        pill.style.color = map[s][0]; pill.textContent = map[s][1];
+      }
+
+      /* ---- รูปถ่าย/ลายเซ็นขนาดใหญ่ แยกเก็บเป็น blob เพื่อไม่ให้ดึงซ้ำทุกครั้ง ---- */
+      function fp(s) { let h = 0; for (let i = 0; i < s.length; i += 997) h = (h * 31 + s.charCodeAt(i)) | 0; return s.length.toString(36) + (h >>> 0).toString(36); }
+      function split(rec) {
+        const doc = JSON.parse(JSON.stringify(rec)), heavy = [];
+        const take = (holder, k, tag) => {
+          const v = holder[k];
+          if (typeof v === 'string' && v.length > 20000 && v.startsWith('data:')) {
+            const key = String(rec.id).replace(/[^A-Za-z0-9_-]/g, '') + '_' + tag + '_' + fp(v);
+            holder[k] = '@blob:' + key; heavy.push({ key, data: v });
+          }
+        };
+        (doc.photos || []).forEach((p, i) => { if (typeof p === 'string') take(doc.photos, i, 'p' + i); else if (p) take(p, 'src', 'p' + i); });
+        if (doc.signatures) Object.keys(doc.signatures).forEach(k => take(doc.signatures, k, 's' + k));
+        return { doc, heavy };
+      }
+      async function fillBlob(v) {
+        if (typeof v !== 'string' || !v.startsWith('@blob:')) return v;
+        const k = v.slice(6);
+        if (!(k in bc)) { try { bc[k] = (await http('/blobs/' + k, 'GET')) || ''; } catch { return ''; } }
+        return bc[k];
+      }
+      async function fill(d) {
+        if (Array.isArray(d.photos)) for (let i = 0; i < d.photos.length; i++) {
+          const p = d.photos[i];
+          if (typeof p === 'string') d.photos[i] = await fillBlob(p); else if (p) p.src = await fillBlob(p.src);
+        }
+        if (d.signatures) for (const k of Object.keys(d.signatures)) d.signatures[k] = await fillBlob(d.signatures[k]);
+      }
+
+      /* ---- เขียน/ลบข้อมูลบนศูนย์กลาง ---- */
+      async function remoteSet(c, d) {
+        let doc = d;
+        if (c === 'records') {
+          const s = split(d); doc = s.doc;
+          for (const h of s.heavy) if (!(h.key in bc)) { await http('/blobs/' + h.key, 'PUT', h.data); bc[h.key] = h.data; }
+        }
+        await http('/' + c + '/' + d.id, 'PUT', { id: d.id, j: JSON.stringify(doc) });
+      }
+      async function remoteDel(c, id) {
+        const w = wires[c][id];
+        if (c === 'records' && w && typeof w.j === 'string') {
+          for (const m of w.j.matchAll(/@blob:([A-Za-z0-9_-]+)/g)) { try { await http('/blobs/' + m[1], 'DELETE'); } catch {} }
+        }
+        await http('/' + c + '/' + id, 'DELETE');
+      }
+
+      function push(c, list) {
+        if (!enabled) return;
+        const ids = new Set(list.map(x => x.id)), jobs = [];
+        for (const d of list) {
+          const j = hsh(sj(d));
+          if (last[c][d.id] !== j) jobs.push(async () => { await remoteSet(c, d); last[c][d.id] = j; known[c].add(d.id); });
+        }
+        for (const id of [...known[c]]) if (!ids.has(id)) jobs.push(async () => { await remoteDel(c, id); known[c].delete(id); delete last[c][id]; });
+        if (!jobs.length) return;
+        chain = chain.then(async () => {
+          let bad = false;
+          for (const job of jobs) { try { await job(); } catch { bad = true; } }
+          saveState(); setStatus(bad ? 'err' : 'ok');
+        });
+      }
+
+      /* ---- รวมข้อมูลจากศูนย์กลางเข้าเครื่องนี้ ---- */
+      function apply(c, remoteList) {
+        const rm = new Map(remoteList.map(d => [d.id, d]));
+        const cur = localList(c), out = [], seen = new Set();
+        const before = sj(cur);
+        for (const l of cur) {
+          seen.add(l.id);
+          const r = rm.get(l.id), dirty = last[c][l.id] !== hsh(sj(l));
+          if (r) {
+            if (dirty && !(c === 'records' && String(r.updatedAt || '') > String(l.updatedAt || ''))) out.push(l);
+            else { out.push(r); last[c][l.id] = hsh(sj(r)); }
+          } else if (known[c].has(l.id) && !dirty) { /* ถูกลบจากเครื่องอื่นแล้ว */ }
+          else out.push(l); // ข้อมูลใหม่ในเครื่องนี้ ยังไม่เคยส่งขึ้นศูนย์กลาง
+        }
+        for (const r of remoteList) {
+          if (!seen.has(r.id) && !known[c].has(r.id)) { out.push(r); last[c][r.id] = hsh(sj(r)); }
+        }
+        const nk = new Set();
+        for (const id of rm.keys()) if (known[c].has(id) || out.some(o => o.id === id)) nk.add(id);
+        known[c].clear(); nk.forEach(id => known[c].add(id));
+        const changed = sj(out) !== before;
+        if (changed) storeLocal(c, out);
+        push(c, out); saveState();
+        return changed;
+      }
+
+      function uiRefresh() {
+        try {
+          if (!State.user || ['wizard', 'detail'].includes(State.view)) return;
+          const a = document.activeElement;
+          if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+          if (document.getElementById('dlgConfirm')) return;
+          const y = window.scrollY;
+          destroyCharts();
+          renderMainShell(document.getElementById('appRoot'));
+          window.scrollTo({ top: y });
+        } catch (e) { console.warn('sync refresh', e); }
+      }
+
+      let timers = {}, firstDone = {};
+      function schedule(c) {
+        clearTimeout(timers[c]);
+        timers[c] = setTimeout(async () => {
+          try {
+            const list = [];
+            for (const w of Object.values(wires[c])) {
+              if (!w || typeof w.j !== 'string') continue;
+              let d; try { d = JSON.parse(w.j); } catch { continue; }
+              if (c === 'records') await fill(d);
+              list.push(d);
+            }
+            const changed = apply(c, list);
+            setStatus('ok');
+            if (!firstDone[c]) {
+              firstDone[c] = true;
+              if (firstDone.users && firstDone.records) afterFirstSync();
+            } else if (changed) uiRefresh();
+          } catch (e) { console.warn('sync', e); setStatus('err'); }
+        }, 150);
+      }
+
+      function afterFirstSync() {
+        readyRes();
+        // เครื่องใหม่ที่เปิดมาแล้วเจอแท็บ "สมัคร" ทั้งที่มีบัญชีกลางแล้ว -> สลับไปหน้าเข้าสู่ระบบ
+        if (!State.user && State.authTab === 'register' && getUsers().length > 0) {
+          const typed = [...document.querySelectorAll('#appRoot input')].some(i => !['checkbox', 'radio'].includes(i.type) && i.value);
+          if (!typed) { State.authTab = 'login'; renderApp(); }
+        } else uiRefresh();
+      }
+
+      function listen(c) {
+        const apply2 = (path, data) => {
+          if (path === '/') {
+            if (data === null || data === undefined) wires[c] = {};
+            else Object.keys(data).forEach(k => { if (data[k] === null) delete wires[c][k]; else wires[c][k] = data[k]; });
+          } else {
+            const id = path.split('/')[1];
+            if (path.split('/').length === 2) { if (data === null) delete wires[c][id]; else wires[c][id] = data; }
+          }
+          schedule(c);
+        };
+        const es = new EventSource(base + '/' + c + '.json');
+        es.addEventListener('put', e => { const m = JSON.parse(e.data); if (m.path === '/') wires[c] = {}; apply2(m.path, m.data); });
+        es.addEventListener('patch', e => { const m = JSON.parse(e.data); apply2(m.path, m.data); });
+        es.onopen = () => setStatus('ok');
+        es.onerror = () => setStatus('err');
+      }
+      function poll(c) {
+        const run = async () => { try { wires[c] = (await http('/' + c, 'GET')) || {}; schedule(c); } catch { setStatus('err'); } };
+        run(); setInterval(run, 20000);
+      }
+
+      function init() {
+        if (!enabled) { setStatus('local'); readyRes(); return; }
+        setStatus('err'); loadState();
+        ['users', 'records'].forEach(c => (typeof EventSource !== 'undefined' ? listen(c) : poll(c)));
+        setTimeout(readyRes, 8000);
+      }
+      // ให้หน้าล็อกอิน/สมัคร รอข้อมูลกลางโหลดเสร็จก่อนตรวจรหัส (สูงสุด 8 วินาที)
+      async function ensure() { await Promise.race([ready, sleep(8000)]); }
+
+      return { init, push, ensure, enabled };
+    })();
 
     function generateDocNo() {
       const now = new Date();
@@ -923,12 +1133,13 @@
       if (eye) eye.className = isPwd ? 'bi bi-eye-slash' : 'bi bi-eye';
     }
 
-    function handleLogin(e) {
+    async function handleLogin(e) {
       e.preventDefault();
       const username = document.getElementById('loginUser').value.trim();
       const password = document.getElementById('loginPass').value;
       const remember = document.getElementById('loginRemember').checked;
 
+      await Sync.ensure();
       const found = getUsers().find(u => u.username.toLowerCase() === username.toLowerCase() && u.password === password);
       if (!found) {
         showToast('ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง', 'danger', 'หากยังไม่มีบัญชี กรุณากดแท็บ "สมัครใช้งานใหม่"');
@@ -943,13 +1154,14 @@
       showToast(`ยินดีต้อนรับ ${State.user.fullName}`, 'success');
     }
 
-    function handleRegister(e) {
+    async function handleRegister(e) {
       e.preventDefault();
       const fullName = document.getElementById('regFullName').value.trim();
       const username = document.getElementById('regUsername').value.trim();
       const password = document.getElementById('regPassword').value;
       if (!fullName || !username || !password) return;
 
+      await Sync.ensure();
       const users = getUsers();
       if (users.some(u => u.username.toLowerCase() === username.toLowerCase())) {
         showToast('ชื่อผู้ใช้งาน (Username) นี้ถูกใช้แล้ว', 'warning', 'กรุณาตั้งชื่อผู้ใช้งานอื่น');
@@ -3030,7 +3242,7 @@
       const step1 = await showDialog({
         type: 'warning',
         title: 'ยืนยันการล้างข้อมูลทั้งหมด (ขั้นตอนที่ 1/2)',
-        message: 'การดำเนินการนี้จะลบบัญชีผู้ใช้งานทั้งหมดและข้อมูลการคัดกรองทั้งหมดในเครื่องนี้อย่างถาวร',
+        message: 'การดำเนินการนี้จะลบบัญชีผู้ใช้งานทั้งหมดและข้อมูลการคัดกรองทั้งหมดในระบบกลาง (ทุกเครื่อง) อย่างถาวร',
         showCancel: true,
         confirmText: 'ดำเนินการต่อ',
         confirmColor: 'bg-amber-600 hover:bg-amber-700'
@@ -3048,6 +3260,8 @@
       });
       if (!step2) return;
 
+      saveUsers([]);
+      saveRecords([]);
       localStorage.removeItem(USERS_KEY);
       localStorage.removeItem(RECORDS_KEY);
       clearSession();
@@ -3846,6 +4060,7 @@
     window.addEventListener('DOMContentLoaded', () => {
       renderApp();
       initBaiboonAssistant();
+      Sync.init();
     });
   </script>
 </body>
